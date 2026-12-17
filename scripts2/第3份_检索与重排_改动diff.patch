@@ -1,0 +1,1058 @@
+--- 原版/paperqa/config.py
++++ 改进后/paperqa/config.py
+@@ -33,12 +33,25 @@
+     retrieval_mode: str = field(default_factory=lambda: os.getenv("RETRIEVAL_MODE", "hybrid"))
+     dense_top_k: int = field(default_factory=lambda: int(os.getenv("DENSE_TOP_K", "8")))
+     rrf_k: int = field(default_factory=lambda: int(os.getenv("RRF_K", "60")))
++    # 词法路召回数：留空（0）= 与 dense_top_k 同宽；单独可调便于做消融
++    bm25_top_k: int = field(default_factory=lambda: int(os.getenv("BM25_TOP_K", "0") or 0))
++    # RRF 融合权重（两路名次分各自乘权重后再相加）：默认等权，改 0 等价于关掉该路
++    dense_weight: float = field(default_factory=lambda: float(os.getenv("DENSE_WEIGHT", "1.0") or 1.0))
++    bm25_weight: float = field(default_factory=lambda: float(os.getenv("BM25_WEIGHT", "1.0") or 1.0))
++    # 稠密路相似度门槛：留空=不过滤；设 0.3 之类的值可把语义不相干的候选挡在融合之外
++    dense_min_sim: float | None = field(
++        default_factory=lambda: float(os.getenv("DENSE_MIN_SIM")) if os.getenv("DENSE_MIN_SIM") else None
++    )
+ 
+     # 查询改写与重排（Phase 2）
+     rewrite_enabled: bool = field(default_factory=lambda: os.getenv("REWRITE_ENABLED", "1") == "1")
+     rerank_enabled: bool = field(default_factory=lambda: os.getenv("RERANK_ENABLED", "1") == "1")
+     rerank_pool: int = field(default_factory=lambda: int(os.getenv("RERANK_POOL", "8")))
+     rerank_base_url: str = field(default_factory=lambda: os.getenv("RERANK_BASE_URL", ""))
++    # 重排请求超时秒数：网关慢时缩短，失败即降级为融合排序
++    rerank_timeout: float = field(default_factory=lambda: float(os.getenv("RERANK_TIMEOUT", "30") or 30))
++    # 重排请求是否走系统/环境代理：1=沿用系统代理；0=直连（本机代理异常或接本地 mock 服务时用）
++    rerank_trust_env: bool = field(default_factory=lambda: os.getenv("RERANK_TRUST_ENV", "1") != "0")
+ 
+     # 意图路由与分级 grounding（Phase 2.5）
+     intent_routing_enabled: bool = field(default_factory=lambda: os.getenv("INTENT_ROUTING_ENABLED", "1") == "1")
+@@ -53,5 +66,23 @@
+     qdrant_collection: str = field(default_factory=lambda: os.getenv("QDRANT_COLLECTION", "papers"))
+     embedding_dim: int = field(default_factory=lambda: int(os.getenv("EMBEDDING_DIM", "1024")))
+ 
++    # ---------- 评测用开关：派生一份覆盖了若干字段的配置（不改全局 settings）----------
++    def with_overrides(self, **kwargs) -> "Settings":
++        """返回一份字段被覆盖的新配置，供评测脚本做「改进前 vs 改进后」对照。
++
++        例：settings.with_overrides(rerank_enabled=False, dense_weight=0.0)
++        """
++        from dataclasses import replace
++
++        unknown = set(kwargs) - {f.name for f in self.__dataclass_fields__.values()}
++        if unknown:
++            raise TypeError(f"未知配置项: {sorted(unknown)}")
++        return replace(self, **kwargs)
++
++    @property
++    def effective_bm25_top_k(self) -> int:
++        """词法路召回数：BM25_TOP_K=0 时与 dense_top_k 同宽（保持原行为）。"""
++        return self.bm25_top_k if self.bm25_top_k > 0 else self.dense_top_k
++
+ 
+ settings = Settings()
+--- 原版/paperqa/vector_index.py
++++ 改进后/paperqa/vector_index.py
+@@ -2,6 +2,11 @@
+ 
+ 单篇论文场景（几百个片段）无需外部向量库，性能完全够用；
+ 接口与 BM25Retriever 对齐，后续多文档/持久化需求出现时平滑升级 Qdrant。
++
++改进点：
++- search() 校验 query 维度与索引一致（换 embedding 模型时立刻报错，而不是静默算错余弦）；
++- 支持 min_sim 相似度下限，低相关候选不进入 RRF 融合（噪声排名不进融合池）；
++- top_k 做合法性校验，避免传 0/负数时切片语义反转。
+ """
+ import numpy as np
+ 
+@@ -10,9 +15,12 @@
+     def __init__(self, vectors: np.ndarray):
+         """vectors: (n, dim)，需已 L2 归一化。"""
+         self.vectors = vectors
++        self.dim = int(vectors.shape[1]) if vectors.ndim == 2 and vectors.shape[1] else 0
+ 
+     @classmethod
+     def from_embeddings(cls, embeddings: list[list[float]]) -> "DenseIndex":
++        if not embeddings:
++            return cls(np.zeros((0, 0), dtype=np.float32))
+         mat = np.asarray(embeddings, dtype=np.float32)
+         if mat.ndim == 1:
+             mat = mat.reshape(1, -1)
+@@ -20,14 +28,31 @@
+         norms[norms == 0] = 1.0
+         return cls(mat / norms)
+ 
+-    def search(self, query_vec: list[float], top_k: int = 8) -> list[tuple[int, float]]:
+-        """余弦相似度 Top-K，返回 [(chunk 下标, 相似度)]。"""
+-        if len(self.vectors) == 0:
++    def search(
++        self, query_vec: list[float], top_k: int = 8, min_sim: float | None = None
++    ) -> list[tuple[int, float]]:
++        """余弦相似度 Top-K，返回 [(chunk 下标, 相似度)]（按相似度降序）。
++
++        min_sim 非空时只返回相似度 >= min_sim 的候选；全被过滤时返回空列表。
++        """
++        if len(self.vectors) == 0 or top_k <= 0:
+             return []
+         q = np.asarray(query_vec, dtype=np.float32)
++        if self.dim and q.shape[0] != self.dim:
++            raise ValueError(f"查询向量维度 {q.shape[0]} 与索引维度 {self.dim} 不一致（检查 EMBEDDING_MODEL/EMBEDDING_DIM）")
+         norm = np.linalg.norm(q)
+         if norm > 0:
+             q = q / norm
+         sims = self.vectors @ q
+-        top = np.argsort(-sims)[:top_k]
+-        return [(int(i), float(sims[i])) for i in top]
++        order = np.argsort(-sims)
++        out: list[tuple[int, float]] = []
++        for i in order[:top_k]:
++            sim = float(sims[i])
++            if min_sim is not None and sim < min_sim:
++                break  # 已按降序排列，后面只会更小
++            out.append((int(i), sim))
++        return out
++
++    def search_raw(self, query_vec: list[float], top_k: int = 8) -> list[tuple[int, float]]:
++        """不做阈值过滤的原始 Top-K（排查用：看未过滤时低分候选长什么样）。"""
++        return self.search(query_vec, top_k=top_k, min_sim=None)
+--- 原版/paperqa/retriever.py
++++ 改进后/paperqa/retriever.py
+@@ -1,8 +1,15 @@
+ """检索模块。
+ 
+ - BM25Retriever：纯词法基线（零 API、零显卡）。
+-- HybridRetriever：稠密向量 + BM25，RRF 融合（Phase 1 主力）。
++- HybridRetriever：稠密向量 + BM25，加权 RRF 融合。
+   稠密路解决跨语言/语义召回，词法路兜底精确术语（公式、缩写、数字）。
++
++改进（第 3 份）：
++1. 融合权重 dense_weight / bm25_weight 与两路召回数 dense_top_k / bm25_top_k 全部参数化，
++   不再写死同一路宽；权重置 0 等价于关掉该路（消融实验用）。
++2. 稠密路支持 minimal 相似度门槛 dense_min_sim，避免「语义不相干但排名第 1」的噪声进入融合。
++3. 命中结果附带融合诊断字段（dense_sim / bm25_score / rrf_score / dense_rank / bm25_rank），
++   改进前后可比、可解释。
+ """
+ import re
+ 
+@@ -30,40 +37,59 @@
+         self.bm25 = BM25Okapi(self.corpus)
+ 
+     def retrieve(self, query: str, top_k: int = 4) -> list[dict]:
+-        q = tokenize(query)
+-        scores = self.bm25.get_scores(q)
+-        ranked = sorted(range(len(self.chunks)), key=lambda i: -scores[i])
+-
++        ranked = self.rank(query, top_k=top_k)
+         hits: list[dict] = []
+-        for i in ranked[:top_k]:
+-            if scores[i] <= 0:
++        for idx, score in ranked:
++            if score <= 0:
+                 break
+-            c = dict(self.chunks[i])
+-            c["score"] = float(scores[i])
++            c = dict(self.chunks[idx])
++            c["score"] = float(score)
+             hits.append(c)
+ 
+         # 若全部得分为 0，退回取分数最高的前几个，保证始终有上下文可答
+         if not hits:
+-            for i in ranked[:top_k]:
+-                c = dict(self.chunks[i])
+-                c["score"] = float(scores[i])
++            for idx, score in ranked:
++                c = dict(self.chunks[idx])
++                c["score"] = float(score)
+                 hits.append(c)
+         return hits
+ 
++    def rank(self, query: str, top_k: int = 4) -> list[tuple[int, float]]:
++        """返回 [(chunk 下标, BM25 分)]，按分数降序；供 HybridRetriever 复用。"""
++        if not self.chunks or top_k <= 0:
++            return []
++        scores = self.bm25.get_scores(tokenize(query))
++        ranked = sorted(range(len(self.chunks)), key=lambda i: -scores[i])
++        return [(int(i), float(scores[i])) for i in ranked[:top_k]]
++
+ 
+ class HybridRetriever:
+-    """混合检索：稠密向量 + BM25，RRF（Reciprocal Rank Fusion）融合。
++    """混合检索：稠密向量 + BM25，加权 RRF（Reciprocal Rank Fusion）融合。
+ 
+     embedder 只要求鸭子类型：提供 .embed(list[str]) -> list[list[float]] 与 .batch_size。
+     BM25 仅在得分 > 0 时参与融合（纯噪声排序不注入 RRF）。
+     """
+ 
+-    def __init__(self, chunks: list[dict], embedder, dense_top_k: int = 8, rrf_k: int = 60):
++    def __init__(
++        self,
++        chunks: list[dict],
++        embedder,
++        dense_top_k: int = 8,
++        rrf_k: int = 60,
++        dense_weight: float = 1.0,
++        bm25_weight: float = 1.0,
++        bm25_top_k: int | None = None,
++        dense_min_sim: float | None = None,
++    ):
+         self.chunks = chunks
+         self.embedder = embedder
+-        self.dense_top_k = dense_top_k
++        self.dense_top_k = max(1, int(dense_top_k))
++        self.bm25_top_k = max(1, int(bm25_top_k)) if bm25_top_k else self.dense_top_k
+         self.rrf_k = rrf_k
+-        self.bm25 = BM25Okapi([tokenize(c["text"]) for c in chunks])
++        self.dense_weight = float(dense_weight)
++        self.bm25_weight = float(bm25_weight)
++        self.dense_min_sim = dense_min_sim
++        self.bm25 = BM25Retriever(chunks) if chunks else None
+ 
+         vectors: list[list[float]] = []
+         for i in range(0, len(chunks), embedder.batch_size):
+@@ -71,48 +97,89 @@
+             vectors.extend(embedder.embed(batch))
+         self.dense = DenseIndex.from_embeddings(vectors)
+ 
+-    def _rrf_fuse(self, rank_lists: list[list[int]]) -> dict[int, float]:
++    def _rrf_fuse(self, rank_lists: list[list[int]], weights: list[float] | None = None) -> dict[int, float]:
++        """加权 RRF：每一路的名次分 1/(rrf_k + pos + 1) 乘以该路权重后累加。"""
++        if weights is None:
++            weights = [1.0] * len(rank_lists)
+         scores: dict[int, float] = {}
+-        for ranks in rank_lists:
++        for ranks, w in zip(rank_lists, weights):
++            if not w:  # 权重 0 = 该路不参与融合（消融实验）
++                continue
+             for pos, idx in enumerate(ranks):
+-                scores[idx] = scores.get(idx, 0.0) + 1.0 / (self.rrf_k + pos + 1)
++                scores[idx] = scores.get(idx, 0.0) + w / (self.rrf_k + pos + 1)
+         return scores
+ 
+     def retrieve(self, query: str, top_k: int = 4) -> list[dict]:
+         return self.retrieve_multi([query], top_k=top_k)
+ 
+     def retrieve_multi(self, queries: list[str], top_k: int = 4) -> list[dict]:
+-        """多路查询检索：每条查询各出稠密+词法排名，全部进 RRF 融合。
++        """多路查询检索：每条查询各出稠密+词法排名，全部进加权 RRF 融合。
+ 
+         Phase 2 核心：配合查询改写，中文原查询 + 英文变体共同召回。
+         """
++        if not self.chunks or top_k <= 0:
++            return []
++
+         dense_ranks: list[int] = []
+         dense_sim: dict[int, float] = {}
++        dense_first_rank: dict[int, int] = {}
+         bm25_rank_lists: list[list[int]] = []
+         bm25_best: dict[int, float] = {}
++        bm25_first_rank: dict[int, int] = {}
+ 
+         for q in queries:
+-            vec = self.embedder.embed([q])[0]
+-            dhits = self.dense.search(vec, top_k=self.dense_top_k)
+-            dense_ranks.extend(i for i, _ in dhits)
+-            for i, s in dhits:
+-                dense_sim[i] = max(dense_sim.get(i, 0.0), s)
++            if self.dense_weight:
++                vec = self.embedder.embed([q])[0]
++                dhits = self.dense.search(vec, top_k=self.dense_top_k, min_sim=self.dense_min_sim)
++                for pos, (i, s) in enumerate(dhits):
++                    dense_ranks.append(i)
++                    dense_sim[i] = max(dense_sim.get(i, 0.0), s)
++                    dense_first_rank.setdefault(i, pos)
+ 
+-            scores = self.bm25.get_scores(tokenize(q))
+-            ranked = sorted(range(len(self.chunks)), key=lambda i: -scores[i])
+-            bm25_rank_lists.append([i for i in ranked[: self.dense_top_k] if scores[i] > 0])
+-            for i in ranked[: self.dense_top_k]:
+-                if scores[i] > bm25_best.get(i, 0.0):
+-                    bm25_best[i] = float(scores[i])
++            if self.bm25_weight and self.bm25 is not None:
++                ranked = self.bm25.rank(q, top_k=self.bm25_top_k)
++                positive = [(i, s) for i, s in ranked if s > 0]
++                bm25_rank_lists.append([i for i, _ in positive])
++                for pos, (i, s) in enumerate(positive):
++                    if s > bm25_best.get(i, -1.0):
++                        bm25_best[i] = s
++                    bm25_first_rank.setdefault(i, pos)
+ 
+-        fused = self._rrf_fuse([dense_ranks, *bm25_rank_lists])
+-        top = sorted(fused.items(), key=lambda x: -x[1])[:top_k]
++        fused = self._rrf_fuse(
++            [dense_ranks, *bm25_rank_lists],
++            weights=[self.dense_weight, *([self.bm25_weight] * len(bm25_rank_lists))],
++        )
++        # 融合后为空（例如稠密路被门槛全过滤、BM25 也无正分命中）→ 退化为原顺序前 top_k，
++        # 仍补齐诊断字段，保证下游（评测/对照表）读字段时不会 KeyError
++        if not fused:
++            return [
++                dict(c, score=0.0, rrf_score=0.0, dense_sim=0.0, bm25_score=0.0, dense_rank=None, bm25_rank=None)
++                for c in self.chunks[:top_k]
++            ]
++
++        top = sorted(fused.items(), key=lambda x: (-x[1], x[0]))[:top_k]
+ 
+         hits: list[dict] = []
+         for idx, rrf in top:
+             c = dict(self.chunks[idx])
+             c["score"] = float(rrf)
++            c["rrf_score"] = round(float(rrf), 5)
+             c["dense_sim"] = round(float(dense_sim.get(idx, 0.0)), 4)
+             c["bm25_score"] = round(float(bm25_best.get(idx, 0.0)), 3)
++            c["dense_rank"] = dense_first_rank.get(idx)
++            c["bm25_rank"] = bm25_first_rank.get(idx)
+             hits.append(c)
+         return hits
++
++    @property
++    def config_summary(self) -> dict:
++        """当前检索参数快照（写进评测报告，保证实验可复现）。"""
++        return {
++            "dense_top_k": self.dense_top_k,
++            "bm25_top_k": self.bm25_top_k,
++            "rrf_k": self.rrf_k,
++            "dense_weight": self.dense_weight,
++            "bm25_weight": self.bm25_weight,
++            "dense_min_sim": self.dense_min_sim,
++            "chunks": len(self.chunks),
++        }
+--- 原版/paperqa/library_retriever.py
++++ 改进后/paperqa/library_retriever.py
+@@ -1,27 +1,21 @@
+-"""全库检索器：Qdrant 稠密 + BM25（从向量库 payload 重建），RRF 融合。
++"""全库检索器：Qdrant 稠密 + BM25（从向量库 payload 重建），加权 RRF 融合。
+ 
+ BM25 语料在构造时从向量库滚动加载（几千片段秒级）；
+ 论文增删后调用 rebuild() 重建词法索引。
+ 融合键为 paper_id:chunk_id（跨论文去重）。
++
++改进（第 3 份，与单篇 HybridRetriever 参数对齐）：
++- dense_top_k / bm25_top_k 独立可调；
++- dense_weight / bm25_weight 加权融合（置 0 关掉该路，消融用）；
++- dense_min_sim 相似度门槛过滤低相关稠密候选；
++- 命中带 rrf_score / dense_rank / bm25_rank 诊断字段。
++分词函数复用 retriever.tokenize（单篇 / 全库两路分词口径必须一致）。
+ """
+-import re
+-
+-import jieba
+ from rank_bm25 import BM25Okapi
+ 
+ from .embeddings import Embedder
++from .retriever import tokenize
+ from .vector_store import QdrantStore
+-
+-
+-def tokenize(text: str) -> list[str]:
+-    """与单篇模式一致的中英混合分词。"""
+-    text = text.lower()
+-    tokens = re.findall(r"[a-z0-9]+", text)
+-    for seg in jieba.cut(text):
+-        seg = seg.strip()
+-        if seg and re.search(r"[\u4e00-\u9fff]", seg):
+-            tokens.append(seg)
+-    return tokens
+ 
+ 
+ def _key(payload: dict) -> str:
+@@ -29,11 +23,27 @@
+ 
+ 
+ class LibraryRetriever:
+-    def __init__(self, store: QdrantStore, embedder: Embedder, dense_top_k: int = 8, rrf_k: int = 60):
++    def __init__(
++        self,
++        store: QdrantStore,
++        embedder: Embedder,
++        dense_top_k: int = 8,
++        rrf_k: int = 60,
++        bm25_top_k: int | None = None,
++        dense_weight: float = 1.0,
++        bm25_weight: float = 1.0,
++        dense_min_sim: float | None = None,
++    ):
+         self.store = store
+         self.embedder = embedder
+-        self.dense_top_k = dense_top_k
++        self.dense_top_k = max(1, int(dense_top_k))
++        self.bm25_top_k = max(1, int(bm25_top_k)) if bm25_top_k else self.dense_top_k
+         self.rrf_k = rrf_k
++        self.dense_weight = float(dense_weight)
++        self.bm25_weight = float(bm25_weight)
++        self.dense_min_sim = dense_min_sim
++        self.chunks: list[dict] = []
++        self.bm25 = None
+         self.rebuild()
+ 
+     def rebuild(self) -> None:
+@@ -43,35 +53,46 @@
+         self.chunks = [p["payload"] for p in points if not p["payload"].get("is_identity")]
+         self.bm25 = BM25Okapi([tokenize(c["text"]) for c in self.chunks]) if self.chunks else None
+ 
+-    def _rrf_fuse(self, rank_lists: list[list[str]]) -> dict[str, float]:
++    def _rrf_fuse(self, rank_lists: list[list[str]], weights: list[float] | None = None) -> dict[str, float]:
++        """加权 RRF：名次分 1/(rrf_k + pos + 1) 乘该路权重后累加；权重 0 = 该路不参与。"""
++        if weights is None:
++            weights = [1.0] * len(rank_lists)
+         scores: dict[str, float] = {}
+-        for ranks in rank_lists:
++        for ranks, w in zip(rank_lists, weights):
++            if not w:
++                continue
+             for pos, key in enumerate(ranks):
+-                scores[key] = scores.get(key, 0.0) + 1.0 / (self.rrf_k + pos + 1)
++                scores[key] = scores.get(key, 0.0) + w / (self.rrf_k + pos + 1)
+         return scores
+ 
+     def retrieve_multi(self, queries: list[str], top_k: int = 6, paper_id: str | None = None) -> list[dict]:
+         """多路查询 × 全库混合检索。paper_id 非空时范围限定单篇。"""
+         dense_ranks: list[str] = []
+         dense_score: dict[str, float] = {}
++        dense_rank_of: dict[str, int] = {}
+         bm25_rank_lists: list[list[str]] = []
+         bm25_best: dict[str, float] = {}
++        bm25_rank_of: dict[str, int] = {}
+         payload_by_key: dict[str, dict] = {}
+ 
+         for q in queries:
+-            vec = self.embedder.embed([q])[0]
+-            points = self.store.search(vec, limit=self.dense_top_k, paper_id=paper_id)
+-            for p in points:
+-                key = _key(p["payload"])
+-                dense_ranks.append(key)
+-                dense_score[key] = max(dense_score.get(key, 0.0), float(p["score"]))
+-                payload_by_key[key] = p["payload"]
++            if self.dense_weight:
++                vec = self.embedder.embed([q])[0]
++                points = self.store.search(vec, limit=self.dense_top_k, paper_id=paper_id)
++                for pos, p in enumerate(points):
++                    if self.dense_min_sim is not None and float(p["score"]) < self.dense_min_sim:
++                        continue  # 相似度门槛：低相关候选不进入融合
++                    key = _key(p["payload"])
++                    dense_ranks.append(key)
++                    dense_score[key] = max(dense_score.get(key, 0.0), float(p["score"]))
++                    dense_rank_of.setdefault(key, pos)
++                    payload_by_key[key] = p["payload"]
+ 
+-            if self.bm25 is not None:
++            if self.bm25_weight and self.bm25 is not None:
+                 scores = self.bm25.get_scores(tokenize(q))
+                 ranked = sorted(range(len(self.chunks)), key=lambda i: -scores[i])
+                 ranks = []
+-                for i in ranked[: self.dense_top_k]:
++                for i in ranked[: self.bm25_top_k]:
+                     if scores[i] <= 0:
+                         continue
+                     c = self.chunks[i]
+@@ -80,9 +101,13 @@
+                     key = _key(c)
+                     ranks.append(key)
+                     bm25_best[key] = max(bm25_best.get(key, 0.0), float(scores[i]))
++                    bm25_rank_of.setdefault(key, len(ranks) - 1)
+                 bm25_rank_lists.append(ranks)
+ 
+-        fused = self._rrf_fuse([dense_ranks, *bm25_rank_lists])
++        fused = self._rrf_fuse(
++            [dense_ranks, *bm25_rank_lists],
++            weights=[self.dense_weight, *([self.bm25_weight] * len(bm25_rank_lists))],
++        )
+         top = sorted(fused.items(), key=lambda x: -x[1])[:top_k]
+ 
+         hits: list[dict] = []
+@@ -92,10 +117,25 @@
+                 pid, cid = key.split(":")
+                 payload = next((c for c in self.chunks if c["paper_id"] == pid and str(c["chunk_id"]) == cid), {})
+             payload["score"] = float(rrf)
++            payload["rrf_score"] = round(float(rrf), 5)
+             payload["dense_sim"] = round(dense_score.get(key, 0.0), 4)
+             payload["bm25_score"] = round(bm25_best.get(key, 0.0), 3)
++            payload["dense_rank"] = dense_rank_of.get(key)
++            payload["bm25_rank"] = bm25_rank_of.get(key)
+             hits.append(payload)
+         return hits
+ 
+     def retrieve(self, query: str, top_k: int = 6, paper_id: str | None = None) -> list[dict]:
+         return self.retrieve_multi([query], top_k=top_k, paper_id=paper_id)
++
++    @property
++    def config_summary(self) -> dict:
++        return {
++            "dense_top_k": self.dense_top_k,
++            "bm25_top_k": self.bm25_top_k,
++            "rrf_k": self.rrf_k,
++            "dense_weight": self.dense_weight,
++            "bm25_weight": self.bm25_weight,
++            "dense_min_sim": self.dense_min_sim,
++            "chunks": len(self.chunks),
++        }
+--- 原版/paperqa/reranker.py
++++ 改进后/paperqa/reranker.py
+@@ -2,6 +2,15 @@
+ 
+ DashScope 的 rerank 不在 OpenAI 兼容协议内，走原生 REST；
+ 对调用失败做完全降级：直接返回融合排序的前 top_n，不阻断问答。
++
++改进（第 3 份）：
++- 超时秒数可配（RERANK_TIMEOUT），网关慢时不至于把整条链路卡死；
++- 请求前对候选做去重与截断（同一片段身份重复会被 rerank 重复计分）；
++- 返回结果带 rerank_applied 标记与 rerank_score，失败降级时保留融合分并标明，
++  让评测脚本能区分「重排生效」与「重排静默降级」；
++- 网关返回的 index 越界/乱序做防御，按 relevance_score 显式降序重排；
++- 是否读取系统/环境代理可由 RERANK_TRUST_ENV 控制（默认 1 沿用系统代理；
++  设为 0 时直连网关——本机代理异常或接本地 mock 服务时用）。
+ """
+ import httpx
+ 
+@@ -14,29 +23,73 @@
+         # rerank 与 embedding 同属百炼，共用 key
+         self.api_key = settings.embedding_api_key
+         self.base = (settings.rerank_base_url or "https://dashscope.aliyuncs.com/api/v1").rstrip("/")
++        self.timeout = float(settings.rerank_timeout or 30)
++        self.trust_env = bool(settings.rerank_trust_env)
++        # 独立 Client 才能按次控制 trust_env（模块级 httpx.post 恒读系统代理）
++        self.client = httpx.Client(timeout=self.timeout, trust_env=self.trust_env)
++        self.last_error: str | None = None  # 最近一次失败原因（评测报告用）
++
++    @staticmethod
++    def _dedupe(hits: list[dict]) -> list[dict]:
++        """按片段身份去重（paper_id/chunk_id 或 page/text 均相同视为同一片段）。"""
++        seen: set = set()
++        out: list[dict] = []
++        for h in hits:
++            ident = (h.get("paper_id"), h.get("chunk_id"), h.get("id"), h.get("page"), h.get("text", "")[:80])
++            if ident in seen:
++                continue
++            seen.add(ident)
++            out.append(h)
++        return out
+ 
+     def rerank(self, query: str, hits: list[dict], top_n: int = 4) -> list[dict]:
+-        """对候选片段按与 query 的相关度重排，返回前 top_n。"""
+-        if len(hits) <= 1:
+-            return hits[:top_n]
++        """对候选片段按与 query 的相关度重排，返回前 top_n。
++
++        任一环节失败即降级：返回融合排序前 top_n，并给每项标 rerank_applied=False。
++        """
++        if top_n <= 0 or not hits:
++            return []
++        if len(hits) == 1:
++            only = dict(hits[0])
++            only["rerank_applied"] = False
++            return [only]
++
++        cands = self._dedupe(hits)
+         try:
+-            resp = httpx.post(
++            resp = self.client.post(
+                 f"{self.base}/services/rerank/text-rerank/text-rerank",
+                 headers={"Authorization": f"Bearer {self.api_key}"},
+                 json={
+                     "model": self.model,
+-                    "input": {"query": query, "documents": [h["text"] for h in hits]},
++                    "input": {"query": query, "documents": [h["text"] for h in cands]},
+                     "parameters": {"return_documents": False, "top_n": top_n},
+                 },
+-                timeout=30,
+             )
+             resp.raise_for_status()
+             results = resp.json()["output"]["results"]
++            scored: list[tuple[float, int]] = []
++            for r in results:
++                idx = int(r["index"])
++                if not 0 <= idx < len(cands):
++                    continue  # 网关返回越界下标时丢弃，宁可少排也不串位
++                scored.append((float(r["relevance_score"]), idx))
++            if not scored:
++                raise ValueError("rerank 返回空结果")
++            scored.sort(key=lambda x: -x[0])  # 不信任网关顺序，显式按分数降序
+             out: list[dict] = []
+-            for r in results:
+-                h = dict(hits[r["index"]])
+-                h["rerank_score"] = round(float(r["relevance_score"]), 4)
++            for score, idx in scored[:top_n]:
++                h = dict(cands[idx])
++                h["rerank_score"] = round(score, 4)
++                h["rerank_applied"] = True
++                h["rerank_rank"] = len(out) + 1
+                 out.append(h)
+-            return out[:top_n]  # 部分网关不严格执行 top_n，这里硬切片兜底
+-        except Exception:
+-            return hits[:top_n]  # 降级：保持融合排序
++            self.last_error = None
++            return out
++        except Exception as e:  # 降级：保持融合排序
++            self.last_error = f"{type(e).__name__}: {str(e)[:120]}"
++            fallback = []
++            for h in cands[:top_n]:
++                h = dict(h)
++                h["rerank_applied"] = False
++                fallback.append(h)
++            return fallback
+--- 原版/paperqa/pipeline.py
++++ 改进后/paperqa/pipeline.py
+@@ -27,11 +27,19 @@
+ 
+     library 模式下 hits 为 payload 字典（paper_id/title/page/chunk_id/text/...）；
+     单篇模式下为 chunk 字典（id/page/text/...）。
++
++    第 3 份补充的可观测字段（供评测脚本与对照表读取，不改变既有调用方）：
++    - rerank_applied: 本次检索是否真的被重排改写（False=未启用/已降级）
++    - rerank_error: 降级原因（None=未降级）
++    - retrieval_config: 本次融合参数快照（权重/召回数/rrf_k）
+     """
+ 
+     hits: list[dict]
+     intent: str  # "extractive"（提取型，严格摘抄） | "analytical"（推理型，允许有据推断）
+     queries: list[str]  # 实际使用的查询（首个为原始问题）
++    rerank_applied: bool = False
++    rerank_error: str | None = None
++    retrieval_config: dict | None = None
+ 
+ 
+ class Pipeline:
+@@ -91,6 +99,10 @@
+                 Embedder(self.settings),
+                 dense_top_k=self.settings.dense_top_k,
+                 rrf_k=self.settings.rrf_k,
++                bm25_top_k=self.settings.effective_bm25_top_k,
++                dense_weight=self.settings.dense_weight,
++                bm25_weight=self.settings.bm25_weight,
++                dense_min_sim=self.settings.dense_min_sim,
+             )
+         return self._library_retriever
+ 
+@@ -113,6 +125,10 @@
+                 Embedder(self.settings),
+                 dense_top_k=self.settings.dense_top_k,
+                 rrf_k=self.settings.rrf_k,
++                bm25_top_k=self.settings.effective_bm25_top_k,
++                dense_weight=self.settings.dense_weight,
++                bm25_weight=self.settings.bm25_weight,
++                dense_min_sim=self.settings.dense_min_sim,
+             )
+         else:
+             self.retriever = BM25Retriever(self.chunks)
+@@ -136,19 +152,39 @@
+         pool = max(effective_top_k, self.settings.rerank_pool)
+ 
+         if self.library_mode:
+-            hits = self._get_library_retriever().retrieve_multi(queries, top_k=pool, paper_id=paper_id)
++            lib_retriever = self._get_library_retriever()
++            hits = lib_retriever.retrieve_multi(queries, top_k=pool, paper_id=paper_id)
++            cfg = lib_retriever.config_summary
+         elif isinstance(self.retriever, HybridRetriever):
+             hits = self.retriever.retrieve_multi(queries, top_k=pool)
++            cfg = self.retriever.config_summary
+         elif self.retriever is not None:
+             hits = self.retriever.retrieve(question, top_k=pool)
++            cfg = {"mode": "bm25", "pool": pool}
+         else:
+             raise RuntimeError("检索器未初始化")
+ 
++        rerank_applied = False
+         if self.reranker is not None and len(hits) > 1:
+             hits = self.reranker.rerank(question, hits, top_n=effective_top_k)
++            rerank_applied = any(h.get("rerank_applied") for h in hits)
++            if not rerank_applied:
++                # 重排失败已自动降级为融合排序：在结果上显式标注，便于评测区分
++                for h in hits:
++                    h["rerank_applied"] = False
+         else:
+             hits = hits[:effective_top_k]
+-        return Retrieved(hits=hits, intent=intent, queries=queries)
++            for h in hits:
++                h["rerank_applied"] = False
++        cfg = {**cfg, "rerank_enabled": self.reranker is not None, "rerank_pool": self.settings.rerank_pool}
++        return Retrieved(
++            hits=hits,
++            intent=intent,
++            queries=queries,
++            rerank_applied=rerank_applied,
++            rerank_error=(self.reranker.last_error if self.reranker is not None else None),
++            retrieval_config=cfg,
++        )
+ 
+     @staticmethod
+     def build_context(hits: list[dict]) -> str:
+--- 原版/scripts/retrieval_check.py
++++ 改进后/scripts/retrieval_check.py
+@@ -0,0 +1,379 @@
++"""检索改进前后对照（第 3 份交付物 · 可复现脚本）。
++
++用法：
++    python scripts/retrieval_check.py                    # 真实向量 + 真实 gte-rerank（需 .env）
++    python scripts/retrieval_check.py --limit 6          # 只跑前 6 题
++    python scripts/retrieval_check.py --offline          # 离线兜底：本地哈希向量 + 本地 mock 重排
++    python scripts/retrieval_check.py --testset eval/testset.sample.json --top-k 4
++
++做什么：
++  对 eval/testset.sample.json 的每一道题，分别用「改进前（等权融合、无重排）」和
++  「改进后（加权融合 + 参数化 Top-k + 重排）」跑一遍检索，逐题记录：
++      · 命中页码（Top-k 片段所在页）
++      · 首个命中 gold 页的名次（排序是否合理）
++      · 是否真正吃到了重排（rerank_applied）
++  最终输出：逐题对照表 + 汇总指标（hit@k、首个 gold 名次均值）+ Markdown/JSON 报告。
++
++说明：这是「检索层」对照，不调生成模型，跑一次几秒；回答质量层面的对照由
++      第 7 份的 run_eval.py 负责。
++"""
++from __future__ import annotations
++
++import argparse
++import hashlib
++import json
++import math
++import os
++import re
++import sys
++import threading
++import time
++from http.server import BaseHTTPRequestHandler, HTTPServer
++from pathlib import Path
++
++import httpx
++
++_ROOT = Path(__file__).resolve().parents[1]
++sys.path.insert(0, str(_ROOT))
++
++from paperqa.chunker import chunk_pages  # noqa: E402
++from paperqa.config import Settings  # noqa: E402
++from paperqa.pdf_parser import parse_pdf  # noqa: E402
++from paperqa.reranker import Reranker  # noqa: E402
++from paperqa.retriever import BM25Retriever, HybridRetriever  # noqa: E402
++
++DIM = 64  # 离线兜底向量的维度（只用于跑通脚本，不代表真实语义空间）
++
++
++# ---------------- 离线兜底用的本地向量器 ----------------
++class LocalHashEmbedder:
++    """字符 n-gram 哈希向量（确定性、零依赖、零网络）。
++
++    仅在 --offline 或未配置 EMBEDDING_API_KEY 时使用：用来验证检索链路与脚本，
++    数值不能当作真实 embedding 的效果。真实对照请在 .env 配好 key 后直接运行本脚本。
++    """
++
++    batch_size = 16
++
++    def embed(self, texts: list[str]) -> list[list[float]]:
++        out: list[list[float]] = []
++        for t in texts:
++            vec = [0.0] * DIM
++            t = re.sub(r"\s+", " ", t.lower())
++            grams = list(t) if len(t) < 200 else [t[i : i + 2] for i in range(len(t) - 1)]
++            for g in grams:
++                h = int(hashlib.md5(g.encode("utf-8")).hexdigest()[:8], 16)
++                vec[h % DIM] += 1.0
++            norm = math.sqrt(sum(v * v for v in vec)) or 1.0
++            out.append([v / norm for v in vec])
++        return out
++
++
++# ---------------- 离线兜底用的本地 mock rerank 服务 ----------------
++class _MockRerankHandler(BaseHTTPRequestHandler):
++    """按 query 与文档的「词面覆盖率 + 二元组重叠 - 长度惩罚」打分，模拟 cross-encoder 量级。
++
++    仅用于证明「重排确实被调用、顺序确实被改写、失败会降级」，
++    分数不代表真实 cross-encoder 质量。刻意与 RRF 的名次融合不同口径，
++    这样「重排是否真的改写了排序」才可观测。
++    """
++
++    def log_message(self, *args):  # 静音访问日志
++        return
++
++    @staticmethod
++    def _terms(text: str) -> set[str]:
++        """术语集合：英文/数字词 + 中文二元组（中文单字区分度太低，短片段会被虚高打分）。"""
++        low = text.lower()
++        terms = set(re.findall(r"[a-z0-9]+", low))
++        for seg in re.findall(r"[\u4e00-\u9fff]+", low):
++            if len(seg) == 1:
++                terms.add(seg)
++            else:
++                terms.update(seg[i : i + 2] for i in range(len(seg) - 1))
++        return terms
++
++    @classmethod
++    def _score(cls, query: str, doc: str) -> float:
++        q, d = cls._terms(query), cls._terms(doc)
++        if not q or not d:
++            return 0.0
++        return round(len(q & d) / len(q), 4)  # 查询术语被该片段覆盖的比例
++
++    def do_POST(self):
++        n = int(self.headers.get("Content-Length", 0))
++        body = json.loads(self.rfile.read(n) or b"{}")
++        q = body.get("input", {}).get("query", "")
++        docs = body.get("input", {}).get("documents", [])
++        scored = [{"index": i, "relevance_score": self._score(q, d)} for i, d in enumerate(docs)]
++        scored.sort(key=lambda x: -x["relevance_score"])
++        top_n = int(body.get("parameters", {}).get("top_n", len(docs)))
++        payload = json.dumps({"output": {"results": scored[:top_n]}}).encode("utf-8")
++        self.send_response(200)
++        self.send_header("Content-Type", "application/json")
++        self.send_header("Content-Length", str(len(payload)))
++        self.end_headers()
++        self.wfile.write(payload)
++
++
++def start_mock_rerank() -> tuple[str, HTTPServer]:
++    srv = HTTPServer(("127.0.0.1", 0), _MockRerankHandler)
++    threading.Thread(target=srv.serve_forever, daemon=True).start()
++    return f"http://127.0.0.1:{srv.server_address[1]}", srv
++
++
++# ---------------- 本地 Ollama 探测（本机可用时的真实语义向量） ----------------
++OLLAMA_BASE = "http://localhost:11434/v1"
++
++
++def _ollama_embed_model() -> str | None:
++    """探测本地 Ollama 是否有 embedding 模型；没有或没起服务就返回 None。"""
++    try:
++        with httpx.Client(timeout=3, trust_env=False) as c:  # 127.0.0.1 不走系统代理
++            r = c.get("http://localhost:11434/api/tags")
++            r.raise_for_status()
++            names = [m.get("name", "") for m in r.json().get("models", [])]
++    except Exception:
++        return None
++    for n in names:
++        low = n.lower()
++        if "embed" in low or "bge" in low or "e5" in low:
++            return n
++    return None
++
++
++# ---------------- 检索跑一题 ----------------
++def run_one(retriever, question: str, top_k: int, reranker: Reranker | None, intent_queries: list[str]) -> dict:
++    if isinstance(retriever, HybridRetriever):
++        hits = retriever.retrieve_multi(intent_queries, top_k=top_k)
++    else:
++        hits = retriever.retrieve(question, top_k=top_k)
++    applied = False
++    err = None
++    if reranker is not None and len(hits) > 1:
++        hits = reranker.rerank(question, hits, top_n=top_k)
++        applied = any(h.get("rerank_applied") for h in hits)
++        err = reranker.last_error
++    pages = [h.get("page") for h in hits]
++    scores = [
++        h.get("rerank_score", h.get("rrf_score", round(float(h.get("score", 0.0)), 4))) for h in hits
++    ]
++    return {"pages": pages, "scores": scores, "rerank_applied": applied, "rerank_error": err}
++
++
++def first_gold_rank(pages: list, gold: list[int]) -> int | None:
++    for i, p in enumerate(pages):
++        if p in gold:
++            return i + 1
++    return None
++
++
++def main() -> None:
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--testset", default="eval/testset.sample.json")
++    ap.add_argument("--pdf", default=None, help="默认用 testset 里的 pdf 字段")
++    ap.add_argument("--top-k", type=int, default=4)
++    ap.add_argument("--limit", type=int, default=None)
++    ap.add_argument("--offline", action="store_true", help="强制离线兜底（本地哈希向量 + 本地 mock 重排）")
++    ap.add_argument(
++        "--embed-backend",
++        default="auto",
++        choices=["auto", "dashscope", "ollama", "hash"],
++        help="向量后端：auto=有 EMBEDDING_API_KEY 用百炼，否则试本地 Ollama，再退回哈希",
++    )
++    ap.add_argument("--emb-model", default=None, help="覆盖向量模型名（如 Ollama 的模型 id）")
++    ap.add_argument(
++        "--rerank-backend",
++        default="auto",
++        choices=["auto", "dashscope", "mock", "none"],
++        help="重排后端：auto=有 key 用百炼 gte-rerank，否则本地 mock；none=不重排",
++    )
++    ap.add_argument("--out", default=None, help="报告输出路径前缀（默认 eval/reports/retrieval_compare）")
++    args = ap.parse_args()
++
++    testset = json.loads((_ROOT / args.testset).read_text(encoding="utf-8"))
++    pdf_path = args.pdf or testset.get("pdf", "data/sample/paperqa_demo.pdf")
++    if not (_ROOT / pdf_path).exists():
++        print(f"找不到论文：{pdf_path}（先运行 python scripts/make_sample_pdf.py）")
++        return
++    questions = testset["questions"][: args.limit] if args.limit else testset["questions"]
++
++    settings = Settings()
++    mock_srv = None
++    # 百炼 key（只有它才能调 gte-rerank / 百炼 embedding）；Ollama 分支会覆盖 settings 里的字段，先留住
++    bailian_key = settings.embedding_api_key
++
++    # ---------- 选向量后端 ----------
++    if args.offline:
++        embed_backend = "hash"
++    elif args.embed_backend != "auto":
++        embed_backend = args.embed_backend
++    elif settings.embedding_api_key:
++        embed_backend = "dashscope"
++    elif _ollama_embed_model():
++        embed_backend = "ollama"
++    else:
++        embed_backend = "hash"
++
++    if embed_backend == "hash":
++        embedder = LocalHashEmbedder()
++        embed_desc = "本地字符 n-gram 哈希向量（非语义）"
++    else:
++        from paperqa.embeddings import Embedder
++
++        if embed_backend == "ollama":
++            model = args.emb_model or _ollama_embed_model()
++            if not model:
++                print("本地 Ollama 无可用 embedding 模型（ollama pull 一个，或用 --embed-backend hash）")
++                return
++            settings = settings.with_overrides(
++                embedding_api_key="ollama",  # Ollama 不校验 key，但 Embedder 要求非空
++                embedding_base_url=OLLAMA_BASE,
++                embedding_model=model,
++            )
++            embed_desc = f"本地 Ollama 语义向量 {model}"
++        else:
++            if not settings.embedding_api_key:
++                print("百炼后端需要 EMBEDDING_API_KEY（.env），改用 --embed-backend ollama 或 hash")
++                return
++            if args.emb_model:
++                settings = settings.with_overrides(embedding_model=args.emb_model)
++            embed_desc = f"百炼语义向量 {settings.embedding_model}"
++        embedder = Embedder(settings)
++
++    # ---------- 选重排后端 ----------
++    if args.offline:
++        rerank_backend = "mock"
++    elif args.rerank_backend != "auto":
++        rerank_backend = args.rerank_backend
++    elif bailian_key:
++        rerank_backend = "dashscope"
++    else:
++        rerank_backend = "mock"
++
++    if rerank_backend == "none":
++        reranker = None
++        rerank_desc = "不重排"
++    elif rerank_backend == "mock":
++        base, mock_srv = start_mock_rerank()
++        # 本地 mock 服务在 127.0.0.1，必须绕开系统代理（本机代理异常时会被劫持）
++        settings = settings.with_overrides(
++            rerank_base_url=base, embedding_api_key=settings.embedding_api_key or "mock-key", rerank_trust_env=False
++        )
++        reranker = Reranker(settings)
++        rerank_desc = "本地 mock 重排（词面覆盖率代理，非 gte-rerank）"
++    else:
++        if not bailian_key:
++            print("百炼重排需要 EMBEDDING_API_KEY（.env），改用 --rerank-backend mock 或 none")
++            return
++        settings = settings.with_overrides(embedding_api_key=bailian_key)
++        if embed_backend == "ollama":
++            print("注意：向量走 Ollama、重排走百炼，需要 EMBEDDING_API_KEY；如只想本地，用 --rerank-backend mock")
++        reranker = Reranker(settings)
++        rerank_desc = f"百炼 {settings.rerank_model}"
++
++    # 离线/降级组合仍按旧口径记录，方便阅读报告
++    offline = embed_backend == "hash" and rerank_backend == "mock"
++    note = f"向量：{embed_desc} ｜ 重排：{rerank_desc}"
++    if embed_backend == "hash" or rerank_backend == "mock":
++        note += "（其中哈希向量 / mock 重排为替身，不代表真实效果）"
++
++    pages = parse_pdf(str(_ROOT / pdf_path))
++    chunks = chunk_pages(pages)
++    print(f"论文：{pdf_path} → {len(pages)} 页 / {len(chunks)} 片段；{note}")
++
++    # 三组配置：基线（改进前） / 改进后（加权+重排） / 改进后去重排（消融参考）
++    base_kw = dict(embedder=embedder, dense_top_k=settings.dense_top_k, rrf_k=settings.rrf_k)
++    before = HybridRetriever(chunks, **base_kw)  # 改进前：等权、两路同宽、无重排
++    after = HybridRetriever(
++        chunks,
++        dense_top_k=settings.dense_top_k,
++        rrf_k=settings.rrf_k,
++        bm25_top_k=max(settings.dense_top_k, settings.effective_bm25_top_k),
++        dense_weight=settings.dense_weight,
++        bm25_weight=settings.bm25_weight,
++        dense_min_sim=settings.dense_min_sim,
++        embedder=embedder,
++    )
++    bm25_only = BM25Retriever(chunks)
++
++    modes = [
++        ("基线·BM25 词法", bm25_only, None),
++        ("改进前·混合等权无重排", before, None),
++        ("改进后·加权融合+重排", after, reranker),
++        ("改进后·去重排（消融）", after, None),
++    ]
++
++    table = []
++    for q in questions:
++        row = {"qid": q["id"], "qtype": q["type"], "question": q["question"], "gold_pages": q.get("gold_pages", [])}
++        for name, retr, rr in modes:
++            res = run_one(retr, q["question"], args.top_k, rr, [q["question"]])
++            res["first_gold_rank"] = first_gold_rank(res["pages"], row["gold_pages"]) if row["gold_pages"] else None
++            row[name] = res
++        table.append(row)
++
++    # ---------- 汇总 ----------
++    summary = {}
++    for name, _, _ in modes:
++        applicable = [r for r in table if r["gold_pages"]]
++        hits = sum(1 for r in applicable if r[name]["first_gold_rank"] is not None)
++        ranks = [r[name]["first_gold_rank"] for r in applicable if r[name]["first_gold_rank"] is not None]
++        applied_cnt = sum(1 for r in table if r[name]["rerank_applied"])
++        summary[name] = {
++            "hit_at_k": round(hits / len(applicable), 3) if applicable else 0.0,
++            "applicable_questions": len(applicable),
++            "mean_first_gold_rank": round(sum(ranks) / len(ranks), 2) if ranks else None,
++            "rerank_applied_questions": applied_cnt,
++        }
++
++    # ---------- 逐题对照 ----------
++    print("\n=== 逐题对照（Top-{} 命中页码）===".format(args.top_k))
++    for r in table:
++        print(f"\n[{r['qid']}] {r['question']}  (gold={r['gold_pages']})")
++        for name, _, _ in modes:
++            d = r[name]
++            # 重排模式汇报 rerank_score，其它模式汇报 rrf_score
++            fs = "rerank" if d["rerank_applied"] else "rrf"
++            sc = ", ".join(f"{x:g}" for x in d["scores"])
++            print(f"  {name:<22} 页={d['pages']} {fs}=[{sc}] 首个gold名次={d['first_gold_rank']}"
++                  f"{' 重排生效' if d['rerank_applied'] else ''}")
++
++    print("\n=== 汇总 ===")
++    for name, s in summary.items():
++        print(f"  {name:<22} hit@{args.top_k}={s['hit_at_k']:<6} 平均首个gold名次={s['mean_first_gold_rank']}"
++              f"  重排生效题数={s['rerank_applied_questions']}")
++
++    # ---------- 落盘 ----------
++    out_prefix = _ROOT / (args.out or "eval/reports/retrieval_compare")
++    out_prefix.parent.mkdir(parents=True, exist_ok=True)
++    ts = time.strftime("%Y%m%d_%H%M%S")
++    md_path = out_prefix.with_name(f"{out_prefix.name}_{ts}.md")
++    json_path = out_prefix.with_name(f"{out_prefix.name}_{ts}.json")
++
++    md = [f"# 检索改进前后对照（{ts}）", "", f"- 论文：`{pdf_path}`（{len(pages)} 页 / {len(chunks)} 片段）",
++          f"- 测试集：`{args.testset}`（{len(table)} 题）", f"- Top-k：{args.top_k}", f"- 说明：{note}", "",
++          "## 汇总", "", "| 配置 | hit@k | 平均首个 gold 名次 | 重排生效题数 |", "|---|---|---|---|"]
++    for name, s in summary.items():
++        md.append(f"| {name} | {s['hit_at_k']} | {s['mean_first_gold_rank']} | {s['rerank_applied_questions']} |")
++    md += ["", "## 逐题对照", "", "| 题号 | 问题 | gold 页 | " + " | ".join(n for n, _, _ in modes) + " |",
++           "|---|---|---|" + "---|" * len(modes)]
++    for r in table:
++        cells = [
++            f"{r[n]['pages']} 首个gold={r[n]['first_gold_rank']}{'（重排）' if r[n]['rerank_applied'] else ''}"
++            for n, _, _ in modes
++        ]
++        md.append(f"| {r['qid']} | {r['question']} | {r['gold_pages']} | " + " | ".join(cells) + " |")
++    md_path.write_text("\n".join(md) + "\n", encoding="utf-8")
++    json_path.write_text(
++        json.dumps({"offline": offline, "pdf": pdf_path, "top_k": args.top_k,
++                    "summary": summary, "rows": table}, ensure_ascii=False, indent=2),
++        encoding="utf-8",
++    )
++    print(f"\n报告：{md_path.relative_to(_ROOT)}\n明细：{json_path.relative_to(_ROOT)}")
++    if mock_srv is not None:
++        mock_srv.shutdown()
++
++
++if __name__ == "__main__":
++    main()
